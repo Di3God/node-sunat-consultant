@@ -2,16 +2,16 @@ const express = require('express');
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 const NodeCache = require('node-cache');
-const rateLimit = require('express-rate-limit'); // Importamos rate-limit
+const rateLimit = require('express-rate-limit');
 
 puppeteer.use(StealthPlugin());
 const app = express();
-const rucCache = new NodeCache({ stdTTL: 86400 }); 
+const rucCache = new NodeCache({ stdTTL: 86400 });
 
 // 1. Configuración del Rate Limit (15 peticiones por minuto)
 const limiter = rateLimit({
-    windowMs: 1 * 60 * 1000, 
-    max: 15, 
+    windowMs: 1 * 60 * 1000,
+    max: 15,
     message: { success: false, message: "Demasiadas peticiones, intenta en un minuto." },
     standardHeaders: true,
     legacyHeaders: false,
@@ -27,6 +27,114 @@ app.use((req, res, next) => {
     });
     next();
 });
+
+// ============================================================================
+// BROWSER SINGLETON (v2): UN solo Chrome persistente para todo el servicio.
+// Antes se lanzaba un Chrome por consulta: con 2+ consultas simultáneas el
+// contenedor se quedaba sin memoria/procesos → "spawn ... EAGAIN".
+// Ahora: un browser compartido + una pestaña por consulta (se cierra al final).
+// Si Chrome muere o se desconecta, se relanza automáticamente en la próxima.
+// ============================================================================
+const LAUNCH_ARGS = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',      // crítico en contenedores: /dev/shm es diminuto
+    '--disable-gpu',
+    '--no-zygote',                  // menos procesos hijos
+    '--no-first-run',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-default-apps',
+    '--disable-sync',
+    '--disable-translate',
+    '--mute-audio',
+    '--hide-scrollbars',
+    '--metrics-recording-only',
+];
+
+let _browser = null;       // instancia compartida
+let _launching = null;     // promesa de lanzamiento en curso (evita lanzamientos dobles)
+
+async function getBrowser() {
+    // Si hay un browser vivo y conectado, reutilizarlo.
+    if (_browser && _browser.connected !== false && _browser.isConnected && _browser.isConnected()) {
+        return _browser;
+    }
+    // Si otro pedido ya lo está lanzando, esperar esa misma promesa.
+    if (_launching) return _launching;
+
+    _launching = (async () => {
+        // Hasta 2 intentos de lanzamiento (el primero puede fallar si el
+        // contenedor está bajo presión momentánea de memoria).
+        let lastErr = null;
+        for (let intento = 1; intento <= 2; intento++) {
+            try {
+                console.log(`[Browser] Lanzando Chrome compartido (intento ${intento})...`);
+                const b = await puppeteer.launch({ headless: "new", args: LAUNCH_ARGS });
+                b.on('disconnected', () => {
+                    console.warn('[Browser] Chrome se desconectó. Se relanzará en la próxima consulta.');
+                    if (_browser === b) _browser = null;
+                });
+                _browser = b;
+                console.log('[Browser] ✅ Chrome listo (PID compartido para todas las consultas).');
+                return b;
+            } catch (e) {
+                lastErr = e;
+                console.error(`[Browser] Falló el lanzamiento (intento ${intento}): ${e.message}`);
+                await new Promise(r => setTimeout(r, 2500));
+            }
+        }
+        throw lastErr || new Error('No se pudo lanzar Chrome');
+    })();
+
+    try {
+        return await _launching;
+    } finally {
+        _launching = null;
+    }
+}
+
+// Si una consulta detecta que el browser murió a mitad de camino, lo marca
+// para que la siguiente lo relance limpio.
+async function resetBrowser() {
+    const b = _browser;
+    _browser = null;
+    if (b) { try { await b.close(); } catch (e) { } }
+}
+
+// ============================================================================
+// COLA DE CONSULTAS (concurrencia 1): las consultas se procesan DE A UNA.
+// Si llegan 8 RUCs del webhook al mismo tiempo, se forman en fila en vez de
+// intentar abrir 8 páginas a la vez. Cada trabajo tiene timeout duro.
+// ============================================================================
+const COLA_MAX = 50;            // tope de la fila (protección contra avalanchas)
+const JOB_TIMEOUT_MS = 90000;   // timeout duro por consulta (90s)
+let _cadena = Promise.resolve();
+let _enCola = 0;
+let _procesadas = 0;
+
+function encolar(fn) {
+    if (_enCola >= COLA_MAX) {
+        return Promise.reject(Object.assign(new Error('Cola de consultas llena, reintenta en unos minutos'), { colaLlena: true }));
+    }
+    _enCola++;
+    const puesto = _enCola;
+    console.log(`[Cola] Trabajo encolado (posición ${puesto}, en fila: ${_enCola})`);
+    const resultado = _cadena.then(async () => {
+        try {
+            return await Promise.race([
+                fn(),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout de consulta (90s) — SUNAT no respondió a tiempo')), JOB_TIMEOUT_MS))
+            ]);
+        } finally {
+            _enCola--;
+            _procesadas++;
+        }
+    });
+    // La cadena sigue aunque este trabajo falle (nunca se rompe la fila).
+    _cadena = resultado.catch(() => { });
+    return resultado;
+}
 
 function pruneEmpty(value) {
     const isBlankString = (v) => typeof v === 'string' && (v.trim() === '' || v.trim() === '-' || v.trim().toUpperCase() === 'N/A' || v.trim().toUpperCase() === 'NO REGISTRADO');
@@ -51,13 +159,12 @@ function pruneEmpty(value) {
 
 async function runScraper(id, tipo) {
     console.log(`[Scraper] Iniciando consulta ${tipo}: ${id}`);
-    const browser = await puppeteer.launch({ 
-        headless: "new", 
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] 
-    });
-    const page = await browser.newPage();
-    
+    const browser = await getBrowser();   // ← Chrome COMPARTIDO (antes: launch por consulta)
+    let page = null;
+
     try {
+        page = await browser.newPage();   // una pestaña por consulta, no un Chrome por consulta
+
         const selectors = {
             ruc: ['#txtRuc', 'input[name="txtRuc"]', 'input[id*="txtRuc"]'],
             dniTab: ['#btnPorDocumento', '[id*="btnPorDocumento"]', '[name="btnPorDocumento"]'],
@@ -178,7 +285,7 @@ async function runScraper(id, tipo) {
             await ctx.click(rucSel, { clickCount: 3 }).catch(() => null);
             await ctx.type(rucSel, id, { delay: 50 });
         }
-        
+
         await Promise.allSettled([
             clickAccept(ctx, 20000),
             page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null)
@@ -323,10 +430,23 @@ async function runScraper(id, tipo) {
         return { success: true, data: pruneEmpty(datos) || {} };
     } catch (e) {
         console.error(`[Scraper] Error: ${e.message}`);
-        return { success: false, message: "Error en Scraper: " + e.message };
+        // Si el error es del browser (murió/desconectado), resetearlo para que
+        // la siguiente consulta lo relance limpio.
+        const msg = String(e.message || '');
+        if (/Target closed|Session closed|Browser|disconnected|Protocol error/i.test(msg)) {
+            console.warn('[Browser] Error de navegador detectado — se reiniciará Chrome.');
+            await resetBrowser();
+        }
+        return { success: false, message: "Error en Scraper: " + e.message, retriable: true };
     } finally {
-        await browser.close();
+        // Solo se cierra la PESTAÑA. El Chrome compartido queda vivo.
+        if (page) { try { await page.close(); } catch (e) { } }
     }
+}
+
+// Consulta encolada: concurrencia 1 (una a la vez) + timeout duro.
+function consultarEnCola(id, tipo) {
+    return encolar(() => runScraper(id, tipo));
 }
 
 // 3. Aplicar limiter a las rutas
@@ -341,9 +461,14 @@ app.post('/consultar-ruc', limiter, async (req, res) => {
         return res.json({ success: true, fromCache: true, data: cached });
     }
 
-    const result = await runScraper(ruc, 'RUC');
-    if (result.success) rucCache.set(ruc, result.data);
-    res.json(result);
+    try {
+        const result = await consultarEnCola(ruc, 'RUC');
+        if (result.success) rucCache.set(ruc, result.data);
+        res.json(result);
+    } catch (e) {
+        const status = e.colaLlena ? 503 : 500;
+        res.status(status).json({ success: false, message: e.message, retriable: true });
+    }
 });
 
 app.post('/consultar-dni', limiter, async (req, res) => {
@@ -357,13 +482,34 @@ app.post('/consultar-dni', limiter, async (req, res) => {
         return res.json({ success: true, fromCache: true, data: cached });
     }
 
-    const result = await runScraper(dni, 'DNI');
-    if (result.success) rucCache.set(`DNI_${dni}`, result.data);
-    res.json(result);
+    try {
+        const result = await consultarEnCola(dni, 'DNI');
+        if (result.success) rucCache.set(`DNI_${dni}`, result.data);
+        res.json(result);
+    } catch (e) {
+        const status = e.colaLlena ? 503 : 500;
+        res.status(status).json({ success: false, message: e.message, retriable: true });
+    }
 });
 
-app.listen(3000, () => {
+// Salud del servicio: estado del browser y de la cola (para monitoreo).
+app.get('/health', (req, res) => {
+    res.json({
+        ok: true,
+        browser: !!(_browser && _browser.isConnected && _browser.isConnected()),
+        enCola: _enCola,
+        procesadas: _procesadas,
+        cacheKeys: rucCache.keys().length,
+        memoriaMB: Math.round(process.memoryUsage().rss / 1048576)
+    });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
     console.log('==========================================');
-    console.log('Servicio activo en puerto 3000');
+    console.log(`Servicio activo en puerto ${PORT}`);
+    console.log('v2: browser singleton + cola concurrencia 1');
     console.log('==========================================');
+    // Pre-lanzar Chrome al arrancar (la primera consulta no paga el arranque).
+    getBrowser().catch(e => console.error('[Browser] Pre-lanzamiento falló (se reintentará en la 1a consulta):', e.message));
 });
