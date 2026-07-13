@@ -102,6 +102,21 @@ async function resetBrowser() {
     if (b) { try { await b.close(); } catch (e) { } }
 }
 
+// AUTO-CIERRE POR INACTIVIDAD (v2.1): si no hay consultas por 3 minutos, se
+// cierra Chrome para liberar memoria. La próxima consulta lo relanza (~3s).
+// Así el contenedor vive ligero entre ráfagas y no muere por OOM.
+const IDLE_CLOSE_MS = 3 * 60 * 1000;
+let _idleTimer = null;
+function programarCierreIdle() {
+    if (_idleTimer) clearTimeout(_idleTimer);
+    _idleTimer = setTimeout(async () => {
+        if (_enCola === 0 && _browser) {
+            console.log('[Browser] 3 min sin consultas — cerrando Chrome para liberar memoria.');
+            await resetBrowser();
+        }
+    }, IDLE_CLOSE_MS);
+}
+
 // ============================================================================
 // COLA DE CONSULTAS (concurrencia 1): las consultas se procesan DE A UNA.
 // Si llegan 8 RUCs del webhook al mismo tiempo, se forman en fila en vez de
@@ -129,6 +144,7 @@ function encolar(fn) {
         } finally {
             _enCola--;
             _procesadas++;
+            programarCierreIdle(); // reinicia el reloj de inactividad tras cada consulta
         }
     });
     // La cadena sigue aunque este trabajo falle (nunca se rompe la fila).
@@ -507,9 +523,11 @@ app.get('/health', (req, res) => {
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
     console.log('==========================================');
-    console.log(`Servicio activo en puerto ${PORT}`);
-    console.log('v2: browser singleton + cola concurrencia 1');
+    console.log(`>>> Servicio activo en PUERTO ${PORT} <<<`);
+    console.log('v2.1: browser lazy + cola concurrencia 1 + auto-cierre idle');
+    console.log(`Memoria al arrancar: ${Math.round(process.memoryUsage().rss / 1048576)} MB`);
     console.log('==========================================');
-    // Pre-lanzar Chrome al arrancar (la primera consulta no paga el arranque).
-    getBrowser().catch(e => console.error('[Browser] Pre-lanzamiento falló (se reintentará en la 1a consulta):', e.message));
+    // v2.1: Chrome NO se lanza al arrancar (lazy). Se lanza con la primera
+    // consulta y se cierra solo tras 3 min de inactividad. El contenedor
+    // queda ligero en reposo (evita el OOM-kill de Railway).
 });
